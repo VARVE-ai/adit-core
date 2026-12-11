@@ -128,7 +128,6 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: 22
-          registry-url: https://registry.npmjs.org
       # npm 11.21+ supports trusted publishing AND distribution-tag updates.
       - run: npm install --global npm@11.21.1
       - uses: actions/download-artifact@v4
@@ -137,12 +136,9 @@ jobs:
           path: .cache/release
       - name: Publish or verify the four exact archives
         run: node scripts/release.mjs publish
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
       - name: Install the uploaded version from npm
         run: node scripts/release-smoke.mjs .cache/release registry
       - name: Promote default versions and publish release notes
         run: node scripts/release.mjs finish
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           GH_TOKEN: ${{ github.token }}
