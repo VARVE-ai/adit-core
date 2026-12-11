@@ -1,5 +1,6 @@
 import {basename,dirname,join} from "node:path";
 import {lstat} from "node:fs/promises";
+import {fileURLToPath} from "node:url";
 import {trackSource} from "./source-checkpoints.js";
 import {createDecipheriv} from "node:crypto";
 import {databaseSnapshot,hasTable,readSource,readSourceJSON} from "./source-io.js";
@@ -34,6 +35,36 @@ export function decryptAntigravity(bytes:Buffer,keyBase64:string):Buffer{
  }
  throw new HistoryFormatError("Antigravity archive could not be decrypted with the configured key");
 }
+function extractUserRequest(content: unknown): unknown {
+ if (typeof content !== "string") return content;
+ const match = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/.exec(content);
+ return match ? match[1] : content;
+}
+function workspaceUriToPath(raw: unknown): string {
+ const text = string(raw).trim();
+ if (!text) return "";
+ let entries: unknown[] = [];
+ if (text.startsWith("[")) {
+  try { const parsed = JSON.parse(text); if (Array.isArray(parsed)) entries = parsed; } catch { return ""; }
+ } else entries = [text];
+ for (const entry of entries) {
+  const uri = string(entry).trim();
+  if (!uri) continue;
+  if (uri.startsWith("file://")) {
+   try { return fileURLToPath(uri); } catch { continue; }
+  }
+  return uri;
+ }
+ return "";
+}
+function brainUsage(row: Record<string, unknown>): Record<string, unknown> | undefined {
+ const usage: Record<string, number> = {};
+ for (const key of ["input_tokens", "cache_read_tokens", "cache_creation_tokens", "output_tokens"] as const) {
+  const value = row[key];
+  if (typeof value === "number" && Number.isFinite(value)) usage[key] = value;
+ }
+ return Object.keys(usage).length ? usage : undefined;
+}
 async function exists(path:string){trackSource(path);try{return (await lstat(path)).isFile();}catch(error){if((error as NodeJS.ErrnoException).code==="ENOENT")return false;throw error;}}
 export function antigravitySource(path:string){return (/\.(db|pb|trajectory\.json)$/.test(path)&&["conversations","implicit"].includes(basename(dirname(path)))) || (basename(path)==="transcript.jsonl"&&basename(dirname(path))==="logs"&&basename(dirname(dirname(path)))===".system_generated");}
 export async function readAntigravity(path:string,provider:string,signal?:AbortSignal){
@@ -55,8 +86,48 @@ export async function readAntigravity(path:string,provider:string,signal?:AbortS
   if(steps.length>=rawCount){messages=steps.map((step,index)=>{cwd ||= first(step,"runCommand.cwd");return message(step,index,{role:step.userInput?"user":"assistant",content:step.userInput??step.plannerResponse??step.runCommand??step.viewFile??step.codeAction??step.grepSearch??step.errorMessage??step.systemMessage??step,timestamp:first(step,"metadata.createdAt")||undefined});});fidelity="trajectory";if(!usageEvents.length)usageEvents=array(doc.generatorMetadata);}
  }
  if(await exists(brainPath)){
-  const rows=jsonLines((await readSource(brainPath,signal)).toString("utf8"));const transcript=rows.filter(row=>["USER_EXPLICIT","MODEL","SYSTEM"].includes(string(row.source))).map((row,index)=>message(row,index,{key:`brain:${row.step_index??index}`,role:row.source==="USER_EXPLICIT"?"user":row.source==="SYSTEM"?"system":"assistant",content:{text:row.content,thinking:row.thinking,tool_calls:row.tool_calls}}));
-  if(!messages.length){messages=transcript;fidelity="brain";}
+  const rows=jsonLines((await readSource(brainPath,signal)).toString("utf8"));
+  const pendingCalls:{id:string;name:string}[]=[];
+  const transcript=rows.filter(row=>["USER_EXPLICIT","MODEL","SYSTEM"].includes(string(row.source))).map((row,index)=>{
+   const stepKey=`brain:${row.step_index??index}`;
+   const source=string(row.source),type=string(row.type);
+   if(source==="USER_EXPLICIT"){
+    pendingCalls.length=0;
+    return message(row,index,{key:stepKey,role:"user",content:extractUserRequest(row.content)});
+   }
+   if(source==="MODEL"&&type==="GENERIC"){
+    const call=pendingCalls.shift();
+    const output=string(row.content);
+    const isError=/^Command exited with code [1-9]\d*/m.test(output)||/^Error:/m.test(output);
+    return message(row,index,{
+     key:stepKey,
+     role:"tool",
+     content:[{type:"tool_result",tool_use_id:call?.id??stepKey,content:output,...(isError?{is_error:true}:{})}],
+    });
+   }
+   if(source==="MODEL"){
+    const blocks:unknown[]=[];
+    const thinking=string(row.thinking);
+    if(thinking)blocks.push({type:"thinking",thinking});
+    const text=string(row.content);
+    if(text)blocks.push({type:"text",text});
+    for(const [ci,rawCall] of array(row.tool_calls).entries()){
+     const name=string(rawCall.name)||"tool";
+     const id=`${stepKey}:call:${ci}`;
+     pendingCalls.push({id,name});
+     blocks.push({type:"tool_use",id,name,input:record(rawCall.args)});
+    }
+    const usage=brainUsage(row);
+    return message(row,index,{
+     key:stepKey,
+     role:"assistant",
+     content:blocks.length?blocks:text,
+     ...(usage?{usage}:{}),
+    });
+   }
+   return message(row,index,{key:stepKey,role:"system",content:row.content});
+  });
+  if(transcript.length&&(!messages.length||fidelity==="heuristic")){messages=transcript;fidelity="brain";}
  }
  const historyPath=join(root,"history.jsonl");
  if(!messages.length&&await exists(historyPath)){
@@ -71,11 +142,46 @@ export async function readAntigravity(path:string,provider:string,signal?:AbortS
  const cachePath=join(root,"cache","last_conversations.json");
  if(!cwd&&await exists(cachePath)){const cache=await readSourceJSON(cachePath,signal);for(const [workspace,value] of Object.entries(cache))if(value===id||first(record(value),"conversationId","cascadeId")===id){cwd=workspace;break;}}
  const titlePath=join(root,"conversation_summaries.db");
- const title=await exists(titlePath)?databaseSnapshot(titlePath,db=>{
-  const row=db.prepare("SELECT title FROM conversation_summaries WHERE conversation_id=?").get(id) as {title:unknown}|undefined;
-  return string(row?.title).trim();
- }):"";
+ const summary=await exists(titlePath)?databaseSnapshot(titlePath,db=>{
+  const columns=new Set((db.prepare("PRAGMA table_info(conversation_summaries)").all() as {name:string}[]).map(c=>c.name));
+  const hasWorkspaceUris=columns.has("workspace_uris");
+  const row=db.prepare(`SELECT title${hasWorkspaceUris?", workspace_uris":""} FROM conversation_summaries WHERE conversation_id=?`).get(id) as {title?:unknown;workspace_uris?:unknown}|undefined;
+  return {title:string(row?.title).trim(),cwd:hasWorkspaceUris?workspaceUriToPath(row?.workspace_uris):""};
+ }):{title:"",cwd:""};
+ if(!cwd&&summary.cwd)cwd=summary.cwd;
+ const title=summary.title;
  const result=session(provider,basename(dirname(path))==="implicit"?`implicit-${id}`:id,cwd,messages,{title,fidelity,usageEvents});
  if(await exists(sidePath)){const doc=await readSourceJSON(sidePath,signal),parent=first(record(doc.agyReader),"parentCascadeId");if(parent){result.parentId=parent;result.relationship="subagent";}}
  return [result];
+}
+
+export async function readAntigravityMetadata(path:string,signal?:AbortSignal):Promise<{sessions:{id:string;cwd:string;parentId?:string;relationship?:string}[];pending?:boolean}>{
+ const brain=basename(path)==="transcript.jsonl";
+ const id=brain?basename(dirname(dirname(dirname(path)))):basename(path).replace(/\.(?:trajectory\.json|db|pb)$/,"");
+ const root=brain?dirname(dirname(dirname(dirname(dirname(path))))):dirname(dirname(path));
+ const dbPath=join(root,"conversations",`${id}.db`);
+ if(brain&&await exists(dbPath))return {sessions:[]};
+ if(path.endsWith(".trajectory.json")&&(await exists(path.replace(/\.trajectory\.json$/,".db"))||await exists(path.replace(/\.trajectory\.json$/,".pb"))))return {sessions:[]};
+ let cwd="",parentId="";
+ const titlePath=join(root,"conversation_summaries.db");
+ if(await exists(titlePath)){
+  const summary=databaseSnapshot(titlePath,db=>{
+   const columns=new Set((db.prepare("PRAGMA table_info(conversation_summaries)").all() as {name:string}[]).map(c=>c.name));
+   if(!columns.has("workspace_uris"))return {cwd:"",parentId:""};
+   const hasParent=columns.has("parent_conversation_id");
+   const row=db.prepare(`SELECT workspace_uris${hasParent?", parent_conversation_id":""} FROM conversation_summaries WHERE conversation_id=?`).get(id) as {workspace_uris?:unknown;parent_conversation_id?:unknown}|undefined;
+   return {cwd:workspaceUriToPath(row?.workspace_uris),parentId:string(row?.parent_conversation_id).trim()};
+  });
+  cwd=summary.cwd;parentId=summary.parentId;
+ }
+ const cachePath=join(root,"cache","last_conversations.json");
+ if(!cwd&&await exists(cachePath)){
+  const cache=await readSourceJSON(cachePath,signal);
+  for(const [workspace,value] of Object.entries(cache))if(value===id||first(record(value),"conversationId","cascadeId")===id){cwd=workspace;break;}
+ }
+ const sessionId=basename(dirname(path))==="implicit"?`implicit-${id}`:id;
+ return {
+  sessions:sessionId?[{id:sessionId,cwd,...(parentId?{parentId,relationship:"subagent"}:{})}]:[],
+  pending:!cwd,
+ };
 }

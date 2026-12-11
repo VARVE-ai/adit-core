@@ -5,6 +5,7 @@ import { cursorWorkspace } from "./cursor.js";
 import { geminiWorkspace } from "./sources.js";
 import { trackSource } from "./source-checkpoints.js";
 import { readDatabaseMetadata } from "./discovery-databases.js";
+import { readAntigravityMetadata } from "./antigravity.js";
 import { isCodexInternalReview } from "./codex.js";
 import {codexFileRows} from "./codex-file.js";
 import {record,string} from "./types.js";
@@ -89,6 +90,7 @@ const result=(id:string,cwd:string,parentId?:string,relationship="subagent"):Met
 
 export async function readSessionMetadata(path:string,provider:string,root:string,workspace:string,signal?:AbortSignal):Promise<MetadataResult> {
   if(provider==="qoder" && isQoderDesktopTranscript(path))return qoderDesktopMetadata(path,signal);
+  if(["antigravity","antigravity-cli"].includes(provider))return readAntigravityMetadata(path,signal);
   const dir=dirname(path), stem=baseID(path);
   const fields=(file:string,keys:readonly string[])=>metadataFields(file,keys,signal);
   if(/\.(db|sqlite|sqlite3|vscdb)$/.test(path))return readDatabaseMetadata(path,provider,signal);
